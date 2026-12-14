@@ -259,11 +259,99 @@ mat3 rotate_y(float radians) {
       -s, 0.0, c);
 }
 
+// ---------------------------------------------------------------------------
+// Ocean
+// ---------------------------------------------------------------------------
+
+// Horizon height, as a fraction of the canvas height measured from the bottom.
+const float HORIZON = 0.3;
+// Virtual camera above the water, looking straight at the horizon.
+const float CAM_HEIGHT = 1.0;
+const float FOCAL = 1.6;
+
+const vec3 HORIZON_GLOW = vec3(0.008, 0.015, 0.032);
+const vec3 WATER_COLOR = vec3(0.002, 0.006, 0.014);
+
+// Faint atmospheric glow that sits right above the horizon line.
+vec3 sky_glow(float height_above_horizon) {
+    return HORIZON_GLOW * exp(-max(height_above_horizon, 0.0) * 10.0);
+}
+
+float wave_height(vec2 p) {
+    float t = u_time;
+    float h = 0.0;
+    h += 0.120 * sin(dot(p, vec2(0.80, 0.60)) * 0.70 + t * 0.9);
+    h += 0.080 * sin(dot(p, vec2(-0.55, 0.83)) * 1.20 + t * 1.2);
+    h += 0.040 * sin(dot(p, vec2(0.30, -0.95)) * 2.60 + t * 1.7);
+    h += 0.060 * noise(vec3(p * 1.4, t * 0.35));
+    h += 0.025 * noise(vec3(p * 4.0, t * 0.6));
+    return h;
+}
+
+vec3 wave_normal(vec2 p, float strength) {
+    vec2 e = vec2(0.02, 0.0);
+    float dx = wave_height(p + e.xy) - wave_height(p - e.xy);
+    float dz = wave_height(p + e.yx) - wave_height(p - e.yx);
+    return normalize(vec3(-dx * strength, 2.0 * e.x, -dz * strength));
+}
+
+// v_uvs are in [0, 1], y pointing up. Only called below the horizon.
+vec3 render_ocean(vec2 uv) {
+    float ocean_px = HORIZON * u_resolution.y;
+    float horizon_px = (HORIZON - 0.5) * u_resolution.y;
+
+    // Screen position relative to the horizon, normalised so the bottom of the
+    // canvas is at y = -1.
+    vec2 p = vec2((uv.x - 0.5) * u_resolution.x, (uv.y - HORIZON) * u_resolution.y) / ocean_px;
+    vec3 rd = normalize(vec3(p.x, min(p.y, -0.0005), FOCAL));
+
+    // Intersect the view ray with the water plane (y = 0).
+    float dist = CAM_HEIGHT / -rd.y;
+    vec2 world = rd.xz * dist;
+
+    // Flatten the waves in the distance so they don't alias into noise.
+    float strength = 1.0 / (1.0 + dist * 0.08);
+    vec3 n = wave_normal(world, strength);
+
+    vec3 refl = reflect(rd, n);
+    refl.y = max(refl.y, 0.0005);
+
+    // Project the reflected ray back onto the screen and sample the same sky,
+    // so the stars in the water line up with the stars above.
+    vec2 sky_p = refl.xy / refl.z * FOCAL;
+    vec2 sky_pixel = vec2(sky_p.x * ocean_px, sky_p.y * ocean_px + horizon_px);
+    vec3 reflected_sky = generate_stars(sky_pixel) * 0.8 + sky_glow(sky_p.y);
+
+    float cos_theta = saturate(dot(n, -rd));
+    float fresnel = 0.02 + 0.98 * pow(1.0 - cos_theta, 5.0);
+
+    // Subtle light on the wave crests so the surface reads even without a moon.
+    float crest = smoothstep(0.05, 0.25, wave_height(world)) * strength;
+    vec3 water = WATER_COLOR + vec3(0.004, 0.010, 0.020) * crest;
+
+    vec3 color = mix(water, reflected_sky, fresnel);
+
+    // Haze towards the horizon.
+    float haze = 1.0 - exp(-dist * 0.035);
+    color = mix(color, HORIZON_GLOW, haze);
+
+    return color;
+}
+
 void main() {
     vec2 pixel_coords = vec2(v_uvs - 0.5) * u_resolution;
 
-    vec3 color = vec3(0.0);
-    color = generate_stars(pixel_coords);
+    float horizon_px = HORIZON * u_resolution.y;
+    float height_above_horizon = (v_uvs.y - HORIZON) * u_resolution.y / horizon_px;
+
+    vec3 sky = generate_stars(pixel_coords) + sky_glow(height_above_horizon);
+
+    vec3 color = sky;
+    if (v_uvs.y < HORIZON + 2.0 / u_resolution.y) {
+        vec3 ocean = render_ocean(v_uvs);
+        float edge = smoothstep(-1.0, 1.0, (v_uvs.y - HORIZON) * u_resolution.y);
+        color = mix(ocean, sky, edge);
+    }
 
     gl_FragColor = vec4(pow(color, vec3(1.0 / 2.2)), 1.0);
 }
